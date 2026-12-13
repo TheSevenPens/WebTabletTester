@@ -192,6 +192,125 @@ test('a pen stroke with only the barrel button bit still draws', async ({ page }
     ).toHaveText('Completed1');
 });
 
+// Script-made pen events, in canvas coordinates. A move may carry a coalesced batch: an
+// untrusted event's own list is empty, so the batch is put in place of getCoalescedEvents.
+type PenStep = {
+    type: string;
+    x: number;
+    y: number;
+    buttons: number;
+    pressure: number;
+    button?: number;
+};
+async function pen(page: Page, steps: (PenStep | PenStep[])[], pointerType = 'pen') {
+    const box = await page.locator(canvasSelector).boundingBox();
+    if (!box) throw new Error('Canvas was not mounted');
+    await page.locator(canvasSelector).evaluate(
+        (element, { steps, left, top, pointerType }) => {
+            const make = (step: PenStep) =>
+                new PointerEvent(step.type, {
+                    bubbles: true,
+                    pointerId: 7,
+                    pointerType,
+                    isPrimary: true,
+                    button: step.button ?? -1,
+                    buttons: step.buttons,
+                    pressure: step.pressure,
+                    clientX: left + step.x,
+                    clientY: top + step.y,
+                });
+            for (const step of steps) {
+                if (Array.isArray(step)) {
+                    const batch = step.map(make);
+                    const outer = make(step[step.length - 1]);
+                    Object.defineProperty(outer, 'getCoalescedEvents', { value: () => batch });
+                    element.dispatchEvent(outer);
+                } else element.dispatchEvent(make(step));
+            }
+        },
+        { steps, left: box.x, top: box.y, pointerType }
+    );
+}
+const move = (x: number, y: number, buttons: number, pressure: number): PenStep => ({
+    type: 'pointermove',
+    x,
+    y,
+    buttons,
+    pressure,
+});
+const paper = [230, 230, 250, 255];
+const ink = [0, 0, 0, 255];
+
+async function completedStrokes(page: Page) {
+    await showStats(page);
+    return page
+        .getByRole('region', { name: 'Stroke statistics' })
+        .locator('.stat-row')
+        .filter({ hasText: 'Completed' });
+}
+
+test('barrel pressed in the air, then the tip touches: the stroke starts on the move', async ({
+    page,
+}) => {
+    await pen(page, [
+        move(100, 200, 0, 0),
+        { type: 'pointerdown', x: 100, y: 200, buttons: 2, pressure: 0, button: 2 },
+        move(140, 200, 2, 0),
+        move(180, 200, 2, 0.6),
+        move(260, 200, 2, 0.6),
+        { type: 'pointerup', x: 260, y: 200, buttons: 0, pressure: 0, button: 2 },
+    ]);
+    await expect.poll(() => pixel(page, 220, 200)).toEqual(ink);
+    expect(await pixel(page, 120, 200)).toEqual(paper);
+    await expect(await completedStrokes(page)).toHaveText('Completed1');
+});
+
+test('lifting with the barrel held and touching again makes two strokes with no bridge', async ({
+    page,
+}) => {
+    await pen(page, [
+        move(100, 200, 0, 0),
+        { type: 'pointerdown', x: 100, y: 200, buttons: 2, pressure: 0.6, button: 2 },
+        move(180, 200, 2, 0.6),
+        move(220, 260, 2, 0),
+        move(300, 260, 2, 0),
+        move(340, 200, 2, 0.6),
+        move(420, 200, 2, 0.6),
+        { type: 'pointerup', x: 420, y: 200, buttons: 0, pressure: 0, button: 2 },
+    ]);
+    await expect.poll(() => pixel(page, 140, 200)).toEqual(ink);
+    await expect.poll(() => pixel(page, 380, 200)).toEqual(ink);
+    expect(await pixel(page, 260, 200)).toEqual(paper);
+    expect(await pixel(page, 260, 260)).toEqual(paper);
+    await expect(await completedStrokes(page)).toHaveText('Completed2');
+});
+
+test('contact changes inside one coalesced batch are handled in order', async ({ page }) => {
+    // One move carries: contact, lift, contact again. Only the outer event has no contact,
+    // so judging by the outer event alone would drop the first contact samples.
+    await pen(page, [
+        move(100, 300, 0, 0),
+        [
+            move(110, 300, 1, 0.6),
+            move(190, 300, 1, 0.6),
+            move(200, 330, 0, 0),
+            move(240, 300, 1, 0.6),
+            move(320, 300, 1, 0.6),
+            move(330, 330, 0, 0),
+        ],
+    ]);
+    await expect.poll(() => pixel(page, 150, 300)).toEqual(ink);
+    await expect.poll(() => pixel(page, 280, 300)).toEqual(ink);
+    expect(await pixel(page, 215, 300)).toEqual(paper);
+    await expect(await completedStrokes(page)).toHaveText('Completed2');
+});
+
+test('a mouse dragged in with its button down does not start a stroke', async ({ page }) => {
+    await pen(page, [move(100, 200, 1, 0.5), move(200, 200, 1, 0.5)], 'mouse');
+    await page.waitForTimeout(50);
+    expect(await pixel(page, 150, 200)).toEqual(paper);
+});
+
 test('a stroke released outside the canvas is finalized once', async ({ page }) => {
     const position = await point(page);
     await page.mouse.move(position.x, position.y);

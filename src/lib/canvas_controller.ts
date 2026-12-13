@@ -1,4 +1,11 @@
-import type { AppSettings, EngineSettings, ProcessedSample, StrokeStats, Viewport } from './types';
+import type {
+    AppSettings,
+    EngineSettings,
+    ProcessedSample,
+    RawSample,
+    StrokeStats,
+    Viewport,
+} from './types';
 import { CanvasRenderer } from './canvas_renderer';
 import { StrokeEngine } from './stroke_engine';
 import { createFrameScheduler } from './frame_scheduler';
@@ -31,6 +38,11 @@ export function createCanvasController(
     const engine = new StrokeEngine(renderer);
     let interaction: Interaction = { mode: 'idle' };
     let spaceDown = false;
+    // The pen last seen over the canvas without contact. Only such a pen may start a stroke
+    // on a move: holding the barrel switch and then touching, or lifting the tip with the
+    // switch held and touching again, sends no pointerdown. A pointer that arrives already in
+    // contact (a mouse dragged in from the toolbar, a pen sliding in) does not start one.
+    let hoveringPen: number | null = null;
     let latest: ProcessedSample | null = null;
     const abort = new AbortController();
     const signal = abort.signal;
@@ -83,12 +95,12 @@ export function createCanvasController(
         event.preventDefault();
         canvas.focus({ preventScroll: true });
         const pan = (event.buttons & POINTER_BUTTONS.middle) !== 0 || spaceDown;
-        if (!pan && !hasContact(raw)) return;
-        try {
-            canvas.setPointerCapture(event.pointerId);
-        } catch {
-            // Synthetic or already-released pointers are not active; drawing still proceeds.
+        if (!pan && !hasContact(raw)) {
+            // A barrel switch pressed in the air: still hovering, so contact may follow on a move.
+            if (raw.pointerType === 'pen') hoveringPen = raw.pointerId;
+            return;
         }
+        capture(event.pointerId);
         if (pan) {
             interaction = {
                 mode: 'panning',
@@ -98,10 +110,32 @@ export function createCanvasController(
             };
             setPanMode();
         } else {
-            interaction = { mode: 'drawing', pointerId: event.pointerId };
-            latest = engine.begin(raw, options.settings());
-            frames.request();
+            startDrawing(raw);
         }
+    }
+
+    function capture(pointerId: number) {
+        try {
+            canvas.setPointerCapture(pointerId);
+        } catch {
+            // Synthetic or already-released pointers are not active; drawing still proceeds.
+        }
+    }
+
+    function startDrawing(raw: RawSample) {
+        interaction = { mode: 'drawing', pointerId: raw.pointerId };
+        latest = engine.begin(raw, options.settings());
+        frames.request();
+    }
+
+    // End the stroke at a sample. The engine does not draw to a pen sample without pressure,
+    // so a stroke ended by contact loss stops at the last contact, with no tail.
+    function finishDrawing(raw: RawSample) {
+        latest = engine.end(raw, options.settings());
+        interaction = { mode: 'idle' };
+        release(raw.pointerId);
+        frames.request();
+        setPanMode();
     }
 
     function pointerMove(event: PointerEvent) {
@@ -117,14 +151,29 @@ export function createCanvasController(
             interaction.y = event.clientY;
             return;
         }
-        if (interaction.mode === 'drawing' && !hasContact(event)) {
-            pointerUp(event);
-            return;
-        }
+        // Contact is decided for every sample, in order, so a stroke can start, end and start
+        // again within one batch of coalesced samples.
         const rect = canvas.getBoundingClientRect();
         for (const eventSample of pointerSamples(event)) {
             const raw = readPointer(eventSample, rect, canvas);
             if (!raw) continue;
+            const contact = hasContact(raw);
+            if (interaction.mode === 'drawing') {
+                if (!contact) {
+                    finishDrawing(raw);
+                    if (raw.pointerType === 'pen') hoveringPen = raw.pointerId;
+                    continue;
+                }
+            } else if (contact) {
+                if (raw.pointerType === 'pen' && hoveringPen === raw.pointerId && !spaceDown) {
+                    capture(raw.pointerId);
+                    startDrawing(raw);
+                    continue;
+                }
+                // Otherwise it is reported like hovering and does not draw.
+            } else if (raw.pointerType === 'pen') {
+                hoveringPen = raw.pointerId;
+            }
             const sample = engine.move(raw, options.settings());
             if (sample) latest = sample;
         }
@@ -155,6 +204,7 @@ export function createCanvasController(
     canvas.addEventListener(
         'pointerleave',
         () => {
+            hoveringPen = null;
             if (interaction.mode === 'idle') {
                 latest = null;
                 frames.request();
